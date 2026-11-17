@@ -256,7 +256,8 @@ function bulletList(rows: { text: string; parent?: string }[]): string {
     if (t.parent) return `<li>${esc(t.text)}</li>`;
     const kids = rows.filter((r) => r.parent && k(r.parent) === k(t.text));
     const sub = kids.length ? `<ul class="sub-list">${kids.map((k) => `<li>${esc(k.text)}</li>`).join('')}</ul>` : '';
-    return `<li>${esc(t.text)}${sub}</li>`;
+    // A heading with lines under it is bold in every section.
+    return kids.length ? `<li><b>${esc(t.text)}</b>${sub}</li>` : `<li>${esc(t.text)}</li>`;
   }).join('')}</ul>`;
 }
 
