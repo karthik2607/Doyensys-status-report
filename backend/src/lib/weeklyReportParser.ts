@@ -501,36 +501,82 @@ function parseActivities(wb: ExcelJS.Workbook): ActivityRow[] {
   const cDet = pick(m, ['Detail', 'Details', 'Description']);
   const cSub = pick(m, ['Sub-bullet', 'Sub bullet', 'Sub-bullet of', 'Sub bullet of', 'Parent']);
 
-  // "Sub-bullet of" holds the HEADING (main bullet); "Detail" is the line
-  // shown under it. Rows that share a heading are grouped under it, in row
-  // order. A row with no heading is a main bullet on its own. The heading does
-  // not need a row of its own — it is created the first time it is named.
-  // A row with a heading but no detail just shows the heading.
-  const key = (s: string) => s.toLowerCase();
-  const out: ActivityRow[] = [];
-  const tops = new Set<string>();
-  const addTop = (workstream: ActivityRow['workstream'], section: string, text: string) => {
-    const k = `${workstream}|${section}|${key(text)}`;
-    if (tops.has(k)) return;
-    tops.add(k);
-    out.push({ workstream, section, detail: text });
-  };
+  // How the sheet is filled in practice:
+  //   Detail       = the heading (main bullet)
+  //   Sub-bullet of = the line(s) shown under it
+  // More than one line under a heading can be given either as separate lines
+  // inside the same cell (Alt+Enter), or on further rows that repeat the same
+  // Detail or leave Detail blank. Rows sharing a heading are grouped under it
+  // in row order.
+  //
+  // The template's own example uses the column the other way round (a row's
+  // 4th column names another row's Detail, e.g. "EBS workflow"). When the 4th
+  // column exactly matches another heading in the same panel, it is read that
+  // way instead, so both styles work in the same sheet.
+  type Raw = { workstream: ActivityRow['workstream']; section: string; detail: string; subs: string[] };
+  const splitLines = (v: unknown): string[] =>
+    cellText(v).split(/\r?\n/).map((s) => norm(s).replace(/^[-•*·]\s*/, '')).filter(Boolean);
+
+  const raws: Raw[] = [];
+  let last: Raw | null = null;
   for (let r = hdr.rowNumber + 1; r <= ws.rowCount; r++) {
     const row = ws.getRow(r);
-    const workstream = normalizeWorkstream(cellText(cWs ? row.getCell(cWs).value : ''));
-    const detail = norm(cellText(cDet ? row.getCell(cDet).value : ''));
-    const heading = cSub ? norm(cellText(row.getCell(cSub).value)) : '';
-    if (!workstream || (!detail && !heading)) continue;
-    if (isExample(detail, heading)) continue;
-    const section = normalizeSection(cSec ? row.getCell(cSec).value : '');
-    if (heading) {
-      addTop(workstream, section, heading);
-      if (detail && key(detail) !== key(heading)) out.push({ workstream, section, detail, parent: heading });
-    } else {
-      addTop(workstream, section, detail);
+    let workstream = normalizeWorkstream(cellText(cWs ? row.getCell(cWs).value : ''));
+    const secRaw = cSec ? norm(cellText(row.getCell(cSec).value)) : '';
+    let detail = norm(cellText(cDet ? row.getCell(cDet).value : ''));
+    const subs = cSub ? splitLines(row.getCell(cSub).value) : [];
+    if (!detail && !subs.length) continue;
+    if (isExample(detail, ...subs)) continue;
+    let section = normalizeSection(secRaw);
+    if (!detail) {
+      // Lines only: they belong to the heading on the row above.
+      if (!last) continue;
+      detail = last.detail;
+      workstream = workstream || last.workstream;
+      if (!secRaw) section = last.section;
     }
+    if (!workstream) continue;
+    last = { workstream, section, detail, subs };
+    raws.push(last);
   }
-  return out;
+
+  const key = (s: string) => s.toLowerCase();
+  const panelKey = (x: { workstream: string; section: string }) => `${x.workstream}|${x.section}`;
+  const headings = new Map<string, Set<string>>();
+  for (const x of raws) {
+    if (!headings.has(panelKey(x))) headings.set(panelKey(x), new Set());
+    headings.get(panelKey(x))!.add(key(x.detail));
+  }
+
+  const out: ActivityRow[] = [];
+  const seenTop = new Set<string>();
+  const seenSub = new Set<string>();
+  const addTop = (x: Raw, text: string) => {
+    const k = `${panelKey(x)}|${key(text)}`;
+    if (seenTop.has(k)) return;
+    seenTop.add(k);
+    out.push({ workstream: x.workstream, section: x.section, detail: text });
+  };
+  const addSub = (x: Raw, text: string, parent: string) => {
+    const k = `${panelKey(x)}|${key(parent)}|${key(text)}`;
+    if (seenSub.has(k) || key(text) === key(parent)) return;
+    seenSub.add(k);
+    out.push({ workstream: x.workstream, section: x.section, detail: text, parent });
+  };
+  const legacyChildren = new Set<string>();
+  for (const x of raws) {
+    const panelHeadings = headings.get(panelKey(x))!;
+    // Template-example style: the 4th column names another row's heading.
+    if (x.subs.length === 1 && key(x.subs[0]) !== key(x.detail) && panelHeadings.has(key(x.subs[0]))) {
+      legacyChildren.add(`${panelKey(x)}|${key(x.detail)}`);
+      addSub(x, x.detail, x.subs[0]);
+      continue;
+    }
+    addTop(x, x.detail);
+    for (const s of x.subs) addSub(x, s, x.detail);
+  }
+  // A row used as a line under another heading is not also a heading itself.
+  return out.filter((o) => o.parent || !legacyChildren.has(`${o.workstream}|${o.section}|${key(o.detail)}`));
 }
 
 function parseContacts(wb: ExcelJS.Workbook): ContactRow[] {
